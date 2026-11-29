@@ -27,6 +27,10 @@ jobs:
         ghc-version: ${{ matrix.ghc }}
         cabal-version: 'latest'
 
+    - name: Install gold, which GHC 9.2 and 9.4 link with
+      if: ${{ runner.os == 'Linux' }}
+      run: command -v ld.gold || (sudo apt-get update && sudo apt-get install -y binutils-gold)
+
     - name: Cache
       uses: actions/cache@v6
       with:
