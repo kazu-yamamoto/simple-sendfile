@@ -9,9 +9,13 @@
 module Network.Sendfile (
     sendfile
   , sendfileWithHeader
+  , sendfileWith
+  , sendfileWithHeaderWith
 #if OS_BSD || OS_MacOS || OS_Linux
   , sendfileFd
   , sendfileFdWithHeader
+  , sendfileFdWith
+  , sendfileFdWithHeaderWith
 #endif
   , FileRange(..)
   ) where

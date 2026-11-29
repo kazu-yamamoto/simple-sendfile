@@ -11,10 +11,13 @@ module Network.Sendfile.Linux (
   , sendfileFd'
   , sendfileWithHeader
   , sendfileFdWithHeader
+  , sendfileWith
+  , sendfileFdWith
+  , sendfileWithHeaderWith
+  , sendfileFdWithHeaderWith
   ) where
 
 import Control.Exception
-import Control.Monad
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
@@ -22,8 +25,9 @@ import Foreign.C.Error (eAGAIN, eINTR, getErrno, throwErrno)
 import Foreign.C.Types
 import Foreign.Marshal (alloca)
 import Foreign.Ptr (Ptr, plusPtr)
+import Data.Void (Void, absurd)
 import Foreign.Storable (poke, sizeOf)
-import GHC.Conc (threadWaitWrite)
+import GHC.Conc (STM, threadWaitWrite)
 import Network.Sendfile.Types
 import Network.Socket
 import System.Posix.Files
@@ -99,21 +103,50 @@ sendfileFd sock fd range hook = do
     sendfileFd' dst fd range hook
 
 sendfileFd' :: Fd -> Fd -> FileRange -> IO () -> IO ()
-sendfileFd' dst src range hook = do
+sendfileFd' dst src range hook =
+    sendfileFdWait (blocking dst) dst src range hook >>= either absurd return
+
+-- | 'sendfile' which gives up once the 'STM' action succeeds, while
+--   waiting for the socket to become writable.  What the action gave is
+--   returned as 'Left'; part of the file may have been sent by then.
+sendfileWith :: Socket -> FilePath -> FileRange -> IO () -> STM a -> IO (Either a ())
+sendfileWith sock path range hook giveUp = bracket setup teardown $ \fd ->
+    sendfileFdWith sock fd range hook giveUp
+  where
+    setup = openFd path ReadOnly defaultFileFlags{nonBlock=True}
+    teardown = closeFd
+
+-- | 'sendfileFd' which gives up as 'sendfileWith' does.
+sendfileFdWith :: Socket -> Fd -> FileRange -> IO () -> STM a -> IO (Either a ())
+sendfileFdWith sock fd range hook giveUp =
+    withFdSocket sock $ \s ->
+        sendfileFdWait (writable sock giveUp) (Fd s) fd range hook
+
+-- Waiting for the socket to become writable: 'Left' when given up.
+type Wait a = IO (Either a ())
+
+blocking :: Fd -> Wait Void
+blocking dst = Right <$> threadWaitWrite dst
+
+writable :: Socket -> STM a -> Wait a
+writable sock giveUp = withWritable sock giveUp (return ())
+
+sendfileFdWait :: Wait a -> Fd -> Fd -> FileRange -> IO () -> IO (Either a ())
+sendfileFdWait wait dst src range hook = do
   checkRange range
   alloca $ \offp -> case range of
         EntireFile -> do
             poke offp 0
             -- System call is very slow. Use PartOfFile instead.
             len <- fileSize <$> getFdStatus src
-            sendfileloop dst src offp len hook
+            sendfileloop wait dst src offp len hook
         PartOfFile off len -> do
             poke offp (fromIntegral off)
-            sendfileloop dst src offp (fromIntegral len) hook
+            sendfileloop wait dst src offp (fromIntegral len) hook
 
 -- The remaining length is COff since CSize is 32-bit on 32-bit platforms.
-sendfileloop :: Fd -> Fd -> Ptr COff -> COff -> IO () -> IO ()
-sendfileloop dst src offp len hook = do
+sendfileloop :: Wait a -> Fd -> Fd -> Ptr COff -> COff -> IO () -> IO (Either a ())
+sendfileloop wait dst src offp len hook = do
     -- Multicore IO manager use edge-trigger mode.
     -- So, calling threadWaitWrite only when errnor is eAGAIN.
     let toSend
@@ -123,18 +156,17 @@ sendfileloop dst src offp len hook = do
     case bytes of
         -1 -> do
             errno <- getErrno
-            if errno == eAGAIN then do
-                threadWaitWrite dst
-                sendfileloop dst src offp len hook
+            if errno == eAGAIN then
+                wait >>= either (return . Left) (\_ -> sendfileloop wait dst src offp len hook)
               else if errno == eINTR then
-                sendfileloop dst src offp len hook
+                sendfileloop wait dst src offp len hook
               else
                 throwErrno "Network.Sendfile.Linux.sendfileloop"
-        0  -> return () -- the file is truncated
+        0  -> return $ Right () -- the file is truncated
         _  -> do
             hook
             let left = len - fromIntegral bytes
-            when (left /= 0) $ sendfileloop dst src offp left hook
+            if left /= 0 then sendfileloop wait dst src offp left hook else return $ Right ()
 
 -- Dst Src in order. take care
 foreign import capi unsafe "sys/sendfile.h sendfile"
@@ -193,31 +225,48 @@ sendfileFdWithHeader :: Socket -> Fd -> FileRange -> IO () -> [ByteString] -> IO
 sendfileFdWithHeader sock fd range hook hdr = do
     checkRange range
     -- Copying is much faster than syscall.
-    sendMsgMore sock $ B.concat hdr
+    sendMsgMore blocking sock (B.concat hdr) >>= either absurd return
     sendfileFd sock fd range hook
 
-sendMsgMore :: Socket -> ByteString -> IO ()
-sendMsgMore sock bs = unsafeUseAsCStringLen bs $ \(buf, len) ->
-    withFdSocket sock $ \fd -> sendloop (Fd fd) buf (fromIntegral len)
+-- | 'sendfileWithHeader' which gives up as 'sendfileWith' does, also
+--   while sending the header.
+sendfileWithHeaderWith :: Socket -> FilePath -> FileRange -> IO () -> [ByteString] -> STM a -> IO (Either a ())
+sendfileWithHeaderWith sock path range hook hdr giveUp = bracket setup teardown $ \fd ->
+    sendfileFdWithHeaderWith sock fd range hook hdr giveUp
+  where
+    setup = openFd path ReadOnly defaultFileFlags{nonBlock=True}
+    teardown = closeFd
 
-sendloop :: Fd -> Ptr CChar -> CSize -> IO ()
-sendloop s buf len = do
+-- | 'sendfileFdWithHeader' which gives up as 'sendfileWith' does, also
+--   while sending the header.
+sendfileFdWithHeaderWith :: Socket -> Fd -> FileRange -> IO () -> [ByteString] -> STM a -> IO (Either a ())
+sendfileFdWithHeaderWith sock fd range hook hdr giveUp = do
+    checkRange range
+    r <- sendMsgMore (const $ writable sock giveUp) sock $ B.concat hdr
+    either (return . Left) (\_ -> sendfileFdWith sock fd range hook giveUp) r
+
+sendMsgMore :: (Fd -> Wait a) -> Socket -> ByteString -> IO (Either a ())
+sendMsgMore wait sock bs = unsafeUseAsCStringLen bs $ \(buf, len) ->
+    withFdSocket sock $ \fd -> sendloop (wait (Fd fd)) (Fd fd) buf (fromIntegral len)
+
+sendloop :: Wait a -> Fd -> Ptr CChar -> CSize -> IO (Either a ())
+sendloop wait s buf len = do
     bytes <- c_send s buf len (#const MSG_MORE)
     if bytes == -1 then do
         errno <- getErrno
-        if errno == eAGAIN then do
-            threadWaitWrite s
-            sendloop s buf len
+        if errno == eAGAIN then
+            wait >>= either (return . Left) (\_ -> sendloop wait s buf len)
           else if errno == eINTR then
-            sendloop s buf len
+            sendloop wait s buf len
           else
             throwErrno "Network.Sendfile.Linux.sendloop"
       else do
         let sent = fromIntegral bytes
-        when (sent /= len) $ do
+        if sent /= len then do
             let left = len - sent
                 ptr = buf `plusPtr` fromIntegral bytes
-            sendloop s ptr left
+            sendloop wait s ptr left
+          else return $ Right ()
 
 foreign import ccall unsafe "send"
   c_send :: Fd -> Ptr CChar -> CSize -> CInt -> IO CSsize

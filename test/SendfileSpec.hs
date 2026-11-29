@@ -5,6 +5,7 @@
 module SendfileSpec where
 
 import Control.Concurrent
+import Control.Concurrent.STM
 import Control.Exception
 import Control.Monad
 import Control.Monad.Trans.Resource (MonadResource, runResourceT)
@@ -76,7 +77,19 @@ spec = do
             sendRejectedH (PartOfFile 2000 (-1)) `shouldReturn` ""
         it "sends nothing if the file does not exist" $ do
             sendMissingH `shouldReturn` ""
+    describe "sendfileWith" $ do
+        it "sends an entire file" $ do
+            sendFileWith EntireFile [] `shouldReturn` True
+        it "sends an header and a part of file" $ do
+            sendFileWith (PartOfFile 2000 1000000) headers `shouldReturn` True
+        it "gives up on a peer which does not read" $ do
+            givingUp (\s g -> sendfileWith s "test/inputFile" EntireFile (return ()) g)
+                `shouldReturn` Just (Left ())
+        it "gives up on a peer which does not read the header" $ do
+            givingUp (\s g -> sendfileWithHeaderWith s "test/inputFile" EntireFile (return ()) [BS.replicate 4000000 'h'] g)
+                `shouldReturn` Just (Left ())
   where
+    headers = [BS.replicate 100 'a', "\n", BS.replicate 200 'b', "\n"]
     fiveSecs = 5000000
     shouldTerminate body = do
         r <- timeout fiveSecs body
@@ -112,8 +125,21 @@ sendFileHLarge range = sendFileCore range headers
       , "\n"
       ]
 
+sendFileWith :: FileRange -> [ByteString] -> IO Bool
+sendFileWith = sendFileCore' True
+
+-- Runs a give-up variant against a peer which never reads, giving up
+-- after 0.1 second.  Nothing if it does not return within 5 seconds.
+givingUp :: (Socket -> STM () -> IO (Either () ())) -> IO (Maybe (Either () ()))
+givingUp act = bracket (socketPair AF_UNIX Stream 0) (\(s1,s2) -> close s1 >> close s2) $ \(s1,_) -> do
+    late <- registerDelay 100000
+    timeout 5000000 $ act s1 (readTVar late >>= check)
+
 sendFileCore :: FileRange -> [ByteString] -> IO Bool
-sendFileCore range headers = bracket setup teardown $ \(s2,_) -> do
+sendFileCore = sendFileCore' False
+
+sendFileCore' :: Bool -> FileRange -> [ByteString] -> IO Bool
+sendFileCore' useWith range headers = bracket setup teardown $ \(s2,_) -> do
     tr "reader:begin"
     runResourceT $ runConduit (sourceSocket s2 .| sinkFile outputFile)
     tr "reader:eof"
@@ -144,6 +170,8 @@ sendFileCore range headers = bracket setup teardown $ \(s2,_) -> do
         return (s2,tid)
       where
         sf s1
+          | useWith && headers == [] = sendfileWith s1 inputFile range (tr "sender:hook") retry >>= either return return
+          | useWith = sendfileWithHeaderWith s1 inputFile range (tr "sender:hook") headers retry >>= either return return
           | headers == [] = sendfile s1 inputFile range (tr "sender:hook")
           | otherwise     = sendfileWithHeader s1 inputFile range (tr "sender:hook") headers
         sendEOF = close
