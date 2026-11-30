@@ -1,5 +1,10 @@
 # ChangeLog for simple-sendfile
 
+## 0.2.34
+
+* Add give-up variants: sendfileWith and friends
+  [#54](https://github.com/kazu-yamamoto/simple-sendfile/pull/54)
+
 ## 0.2.33
 
 GHC 9.2 or later is required.
